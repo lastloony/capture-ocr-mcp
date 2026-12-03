@@ -9,3 +9,4 @@ winrt-Windows.Storage.Streams>=3.0
 winrt-Windows.Globalization>=3.0
 winrt-Windows.Foundation>=3.0
 winrt-Windows.Foundation.Collections>=3.0
+typing-extensions>=4.8

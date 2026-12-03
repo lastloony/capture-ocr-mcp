@@ -16,11 +16,14 @@
 import asyncio
 import os
 import threading
+from typing_extensions import TypedDict
 
 os.environ.setdefault("OPENCV_LOG_LEVEL", "ERROR")
 
 import cv2
 from mcp.server.mcpserver import Image, MCPServer
+
+from codex_usage import remaining_percent
 
 DEVICE = int(os.environ.get("CAPTURE_DEVICE", "0"))
 WIDTH = int(os.environ.get("CAPTURE_WIDTH", "1920"))
@@ -29,6 +32,7 @@ OCR_ENGINE = os.environ.get("OCR_ENGINE", "rapid")
 OCR_LANG = os.environ.get("OCR_LANG", "ru")
 OCR_GPU = os.environ.get("OCR_GPU", "1") == "1"
 KEEP_OPEN = os.environ.get("KEEP_OPEN", "0") == "1"
+CODEX_USAGE_ONLY = os.environ.get("CODEX_USAGE_ONLY", "0") == "1"
 
 MIN_SKIP = 15  # кадров пропустить после открытия
 
@@ -177,7 +181,11 @@ def _layout(items, with_boxes):
 
 # ---------- инструменты ----------
 
-@mcp.tool()
+def _raw_screen_tool(fn):
+    return fn if CODEX_USAGE_ONLY else mcp.tool()(fn)
+
+
+@_raw_screen_tool
 async def read_screen(
     region: str = "",
     scale: float = 1.0,
@@ -222,7 +230,82 @@ async def read_screen(
     return _layout(items, with_boxes) if items else "(текст не найден)"
 
 
+class CodexUsage(TypedDict):
+    five_hour_remaining_pct: int | None
+    weekly_remaining_pct: int | None
+
+
+def _usage_regions():
+    """Only operator-configured crops; never use the entire frame as a fallback."""
+    regions = {}
+    for key, name in (
+        ("five_hour", "CODEX_USAGE_5H_REGION"),
+        ("weekly", "CODEX_USAGE_WEEKLY_REGION"),
+    ):
+        try:
+            region = _parse_region(os.environ.get(name, ""))
+        except ValueError:
+            continue
+        if region and min(region[:2]) >= 0 and min(region[2:]) > 0:
+            regions[key] = region
+    return regions
+
+
+def _read_usage_meter(frame, region, window, bare):
+    x, y, w, h = region
+    height, width = frame.shape[:2]
+    if x + w > width or y + h > height:
+        return None
+    crop = frame[y:y + h, x:x + w]
+    enlarged = cv2.resize(crop, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+    items = _ocr_rapid(enlarged)
+
+    # A faint or clipped reading is worse than no reading. Use the existing
+    # layout logic but do not discard singleton '%' signs from this path.
+    if any(score < 0.8 for *_, value, score in items if value.strip()):
+        return None
+    return remaining_percent(_layout(items, False), window, bare)
+
+
 @mcp.tool()
+async def get_codex_usage() -> CodexUsage:
+    """Reads two Codex usage meters from local screen crops; never returns OCR text or images.
+
+    Show the Codex Usage screen first. Each value is percent remaining (0–100),
+    or null if its crop is unconfigured, unreadable, or ambiguous.
+    """
+    result: CodexUsage = {"five_hour_remaining_pct": None, "weekly_remaining_pct": None}
+    regions = _usage_regions()
+    if not regions:
+        return result
+
+    try:
+        frame = await asyncio.to_thread(_grab)
+    except Exception:
+        # Never pass capture errors or other raw data through this narrow tool.
+        return result
+
+    bare = os.environ.get("CODEX_USAGE_BARE_PERCENT", "").strip().lower()
+    for window, field in (
+        ("five_hour", "five_hour_remaining_pct"),
+        ("weekly", "weekly_remaining_pct"),
+    ):
+        if window in regions:
+            try:
+                value = await asyncio.to_thread(
+                    _read_usage_meter, frame, regions[window], window, bare
+                )
+            except Exception:
+                # The other meter can still succeed; do not expose OCR errors.
+                continue
+            if field == "five_hour_remaining_pct":
+                result["five_hour_remaining_pct"] = value
+            else:
+                result["weekly_remaining_pct"] = value
+    return result
+
+
+@_raw_screen_tool
 async def screenshot(region: str = "", max_width: int = 1600) -> Image:
     """Возвращает снимок экрана второго ПК (кадр с карты захвата) как изображение.
 
