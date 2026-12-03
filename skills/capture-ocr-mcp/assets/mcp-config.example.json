@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "capture-ocr": {
+      "command": "C:\\path\\to\\capture-ocr-mcp\\.venv\\Scripts\\python.exe",
+      "args": ["C:\\path\\to\\capture-ocr-mcp\\server.py"],
+      "env": {
+        "CAPTURE_DEVICE": "0"
+      }
+    }
+  }
+}
