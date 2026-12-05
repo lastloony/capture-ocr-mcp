@@ -1,7 +1,7 @@
 .venv/
 __pycache__/
 *.pyc
-# кадры и снимки экрана при отладке — могут содержать чужие данные
+# debug frames and screenshots may contain other people's data
 *.png
 *.jpg
 *.jpeg

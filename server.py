@@ -1,17 +1,17 @@
-"""Локальный MCP-сервер: кадр с карты захвата -> текст.
+"""Local MCP server: capture card frame -> text.
 
-Основной OCR — RapidOCR (PP-OCRv5, модель eslav: русский/английский) на GPU
-через DirectML; запасной — встроенный OCR Windows.
+Primary OCR: RapidOCR (PP-OCRv5, eslav model: Russian/English) on the GPU
+via DirectML; fallback: built-in Windows OCR.
 
-Настройки через переменные окружения:
-  CAPTURE_DEVICE  индекс устройства DirectShow (по умолчанию 0)
-  CAPTURE_WIDTH   ширина кадра (1920)
-  CAPTURE_HEIGHT  высота кадра (1080)
+Settings via environment variables:
+  CAPTURE_DEVICE  DirectShow device index (default: 0)
+  CAPTURE_WIDTH   frame width (1920)
+  CAPTURE_HEIGHT  frame height (1080)
   OCR_ENGINE      rapid | windows (rapid)
-  OCR_LANG        язык для Windows OCR: ru, en-US ... (ru)
-  OCR_GPU         1 = RapidOCR на видеокарте через DirectML (по умолчанию 1)
-  KEEP_OPEN       1 = держать карту открытой между вызовами (быстрее,
-                  но OBS не сможет её использовать). По умолчанию 0.
+  OCR_LANG        Windows OCR language: ru, en-US ... (ru)
+  OCR_GPU         1 = run RapidOCR on the GPU via DirectML (default: 1)
+  KEEP_OPEN       1 = keep the card open between calls (faster,
+                  but OBS cannot use it). Default: 0.
 """
 import asyncio
 import os
@@ -30,7 +30,7 @@ OCR_LANG = os.environ.get("OCR_LANG", "ru")
 OCR_GPU = os.environ.get("OCR_GPU", "1") == "1"
 KEEP_OPEN = os.environ.get("KEEP_OPEN", "0") == "1"
 
-MIN_SKIP = 15  # кадров пропустить после открытия
+MIN_SKIP = 15  # frames to skip after opening
 
 mcp = MCPServer("capture-ocr")
 _cap_lock = threading.Lock()
@@ -39,13 +39,13 @@ _cap = None
 _rapid = None
 
 
-# ---------- захват ----------
+# ---------- capture ----------
 
 def _open():
-    # Разрешение передаётся сразу при открытии. Если открыть устройство с
-    # настройками по умолчанию (OpenCV берёт 640x480) и потом переключить
-    # через set(), масштабатор карты MS2131 сбивается: живое изображение
-    # оказывается уменьшенным в углу кадра, остальное — старый буфер или шум.
+    # Set the resolution when opening the device. If the device is opened with
+    # the default settings (OpenCV uses 640x480) and then reconfigured via
+    # set(), the MS2131 scaler malfunctions: the live image appears scaled down
+    # in a corner of the frame, while the rest contains an old buffer or noise.
     cap = cv2.VideoCapture(DEVICE, cv2.CAP_DSHOW, [
         cv2.CAP_PROP_FRAME_WIDTH, WIDTH,
         cv2.CAP_PROP_FRAME_HEIGHT, HEIGHT,
@@ -65,7 +65,7 @@ def _grab():
         cap = _cap if reused else _open()
         _cap = None
         try:
-            # первые кадры после открытия бывают пустыми или из старого буфера
+            # the first frames after opening may be empty or from an old buffer
             for _ in range(1 if reused else MIN_SKIP):
                 cap.grab()
             ok, frame = cap.read()
@@ -87,7 +87,7 @@ def _parse_region(region):
 
 
 # ---------- OCR ----------
-# Оба движка возвращают список (x, y, w, h, text, score) в координатах img.
+# Both engines return a list of (x, y, w, h, text, score) in img coordinates.
 
 def _rapid_engine():
     global _rapid
@@ -99,7 +99,7 @@ def _rapid_engine():
             "Rec.ocr_version": OCRVersion.PPOCRV5,
             "Rec.model_type": ModelType.MOBILE,
             "Rec.lang_type": LangRec.ESLAV,
-            # классификатор поворота на экранном тексте только вредит
+            # the rotation classifier only hurts screen text recognition
             "Global.use_cls": False,
             "Global.max_side_len": 4000,
             "Global.log_level": "error",
@@ -146,12 +146,12 @@ def _is_noise(text, score, min_score):
     t = text.strip()
     if not t or score < min_score:
         return True
-    # одиночные символы — обычно иконки, распознанные как буквы
+    # single characters are usually icons misrecognized as letters
     return len(t) == 1 and not t.isdigit()
 
 
 def _layout(items, with_boxes):
-    """Собирает фрагменты в строки экрана: сверху вниз, внутри строки слева направо."""
+    """Groups fragments into screen lines: top to bottom, left to right within each line."""
     items = sorted(items, key=lambda it: it[1] + it[3] / 2)
     rows = []
     for it in items:
@@ -175,7 +175,7 @@ def _layout(items, with_boxes):
     return "\n".join(lines)
 
 
-# ---------- инструменты ----------
+# ---------- tools ----------
 
 @mcp.tool()
 async def read_screen(
@@ -185,19 +185,19 @@ async def read_screen(
     engine: str = "",
     min_score: float = 0.5,
 ) -> str:
-    """Распознаёт текст на экране второго ПК (кадр с карты захвата).
+    """Recognizes text on the second PC's screen (a capture card frame).
 
-    Строки выводятся в порядке расположения на экране; фрагменты, стоящие
-    на одной высоте (разные колонки/окна), разделены тремя пробелами.
+    Lines follow their on-screen order; fragments at the same height
+    (different columns/windows) are separated by three spaces.
 
-    region: необязательная область "x,y,w,h" в пикселях исходного кадра
-            (1920x1080). Пусто = весь экран.
-    scale: увеличение перед OCR. Для всего экрана оптимально 1.0; для
-           небольшой области с мелким текстом можно 2-3.
-    with_boxes: добавить к каждому фрагменту координаты [x,y,w,h] в пикселях кадра.
-    engine: "rapid" (нейросеть, точнее на мелком тексте) или "windows".
-            Пусто = по умолчанию (rapid).
-    min_score: отбросить фрагменты с уверенностью ниже порога (0..1, только rapid).
+    region: optional "x,y,w,h" area in source frame pixels
+            (1920x1080). Empty = full screen.
+    scale: enlargement before OCR. Use 1.0 for the full screen; 2-3 works well
+           for a small area with fine text.
+    with_boxes: add [x,y,w,h] coordinates in frame pixels to each fragment.
+    engine: "rapid" (neural OCR, more accurate on small text) or "windows".
+            Empty = default (rapid).
+    min_score: discard fragments with confidence below this threshold (0..1, rapid only).
     """
     frame = await asyncio.to_thread(_grab)
     reg = _parse_region(region)
@@ -224,10 +224,10 @@ async def read_screen(
 
 @mcp.tool()
 async def screenshot(region: str = "", max_width: int = 1600) -> Image:
-    """Возвращает снимок экрана второго ПК (кадр с карты захвата) как изображение.
+    """Returns a screenshot of the second PC's screen (a capture card frame) as an image.
 
-    region: необязательная область "x,y,w,h" в пикселях исходного кадра.
-    max_width: уменьшить до этой ширины (экономит токены).
+    region: optional "x,y,w,h" area in source frame pixels.
+    max_width: downscale to this width (saves tokens).
     """
     frame = await asyncio.to_thread(_grab)
     reg = _parse_region(region)
@@ -241,5 +241,5 @@ async def screenshot(region: str = "", max_width: int = 1600) -> Image:
 
 if __name__ == "__main__":
     if OCR_ENGINE == "rapid":
-        _rapid_engine()  # загрузить модели заранее, чтобы первый вызов был быстрым
+        _rapid_engine()  # preload models so the first call is fast
     mcp.run()
